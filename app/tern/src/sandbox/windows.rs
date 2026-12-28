@@ -1,17 +1,17 @@
 //! The Windows sandbox: a job object per tab (`Local\<name>`), holding its
-//! panes' launchers and everything they start to the tab's ceilings (a hard
+//! panes' programs and everything they start to the tab's ceilings (a hard
 //! CPU rate cap, a job-wide memory limit).
 //!
 //! Each launcher opens the job (making it when it is the first), sets its
-//! ceilings again (the tab's may have changed), joins it and runs the
-//! program as a child on the pane's console, which the job holds as well.
-//! The last launcher to exit closes the job, which ends what is left in it.
+//! ceilings again (the tab's may have changed) and joins it, with a job of
+//! its own that ends its process tree when the launcher exits. The last
+//! launcher to exit closes the tab's job, which ends what is left in it.
 
 use std::{
 	io,
 	os::windows::{
 		ffi::OsStrExt as _,
-		io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+		io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle},
 	},
 	process::{Command, ExitCode},
 };
@@ -74,14 +74,22 @@ fn last_error(what: &'static str) -> Error {
 pub(super) fn run(args: Args) -> Result<ExitCode, Error> {
 	let job = open_job(&args.name)?;
 	limit(&job, args.limits)?;
-	// SAFETY: both handles are open: the job's, and this process's
-	// pseudo-handle.
+	// SAFETY: both handles are open: the job's and this process's.
 	if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
 		return Err(last_error("can't join the sandbox's job"));
 	}
-	// Ctrl+C and Ctrl+Break are the program's (it shares the console); the
-	// launcher waits on. A handler, not ignoring them, which the program
-	// would inherit.
+	// Keep jobs open until exit: dropping one ends this process with code 0.
+	std::mem::forget(job);
+	// SAFETY: GetCurrentProcess returns this process's valid pseudo-handle.
+	let tree = stencil_os::process::kill_on_close(
+		unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) },
+		stencil_os::process::Leaving::Never,
+	);
+	let Some(tree) = tree else {
+		return Err(last_error("can't hold the program's tree"));
+	};
+	// Keep the tree job open until exit too.
+	std::mem::forget(tree);
 	// SAFETY: `swallow` is a valid handler for the process's life.
 	if unsafe { SetConsoleCtrlHandler(Some(swallow), TRUE) } == 0 {
 		return Err(last_error("can't leave Ctrl+C to the program"));
@@ -180,5 +188,33 @@ mod tests {
 		assert_eq!(cpu_rate(4, 16), 2500);
 		assert_eq!(cpu_rate(1, 20_000), 1);
 		assert_eq!(cpu_rate(32, 16), 10_000);
+	}
+
+	#[test]
+	#[ignore = "runs as a subprocess"]
+	fn sandbox_helper() {
+		let Ok(name) = std::env::var("TERN_TEST_SANDBOX_NAME") else {
+			return;
+		};
+		let args = Args {
+			name,
+			limits: Limits {
+				cpus:       Some(std::num::NonZeroU16::new(1).unwrap()),
+				memory_mib: None,
+			},
+			program: std::ffi::OsString::from("cmd.exe"),
+			arguments: ["/c", "exit", "7"].map(std::ffi::OsString::from).to_vec(),
+		};
+		assert_eq!(run(args).expect("the sandbox starts the program"), ExitCode::from(7));
+	}
+
+	#[test]
+	fn run_starts_the_program_and_propagates_its_exit_code() {
+		let status = Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", "sandbox::windows::tests::sandbox_helper", "--ignored", "-q"])
+			.env("TERN_TEST_SANDBOX_NAME", format!("tern-test-run-{}", std::process::id()))
+			.status()
+			.unwrap();
+		assert!(status.success(), "the sandbox helper failed: {status}");
 	}
 }

@@ -447,7 +447,7 @@ fn hand_off() -> bool {
 		.stdin(std::process::Stdio::null())
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null());
-	command.spawn().is_ok()
+	stencil_os::process::spawn_breaking_away(&mut command, 0).is_ok()
 }
 
 /// Set on the window [`detach`] starts, which then opens the window of a

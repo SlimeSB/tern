@@ -47,6 +47,8 @@ use super::{
 
 /// A program on a local pseudoconsole.
 pub(super) struct Local {
+	/// Drops before `console` to end the process tree first.
+	job:     Option<OwnedHandle>,
 	/// The pseudoconsole (for resizing); dropping it ends the program's
 	/// console.
 	console: conpty::Console,
@@ -84,7 +86,7 @@ impl Local {
 		if let Err(error) = stencil_os::console::heed_ctrl_c() {
 			tracing::warn!(%error, "cannot stop ignoring Ctrl+C");
 		}
-		let conpty::Started { console, process, input, output } =
+		let conpty::Started { job, console, process, input, output } =
 			conpty::start(&Spawn { cwd, ..*spawn }).inspect_err(
 				|e| tracing::warn!(program = spawn.program, error = %e, "cannot spawn pty program"),
 			)?;
@@ -103,7 +105,7 @@ impl Local {
 		let input = start_writer(conpty_input::TspOverOsc::new(input))?;
 		watch_exit(&process, wake.clone())?;
 		let reader = reader::Reader::start(source, wake)?;
-		Ok(Self { console, process, input, reader, output: Vec::new(), status: None })
+		Ok(Self { job, console, process, input, reader, output: Vec::new(), status: None })
 	}
 
 	/// The output queue.
@@ -169,7 +171,7 @@ impl Local {
 impl Drop for Local {
 	/// Ends a program still running.
 	fn drop(&mut self) {
-		if self.try_wait().is_none() {
+		if self.job.take().is_none() && self.try_wait().is_none() {
 			let _ = self.process.kill();
 		}
 	}

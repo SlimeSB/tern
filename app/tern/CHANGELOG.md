@@ -13,6 +13,13 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### Windows
+
+- Closing a tab on Windows could keep its folder locked for a few seconds, so it could not be renamed right away
+- A Tern window started from a folder kept that folder locked until the window closed
+
 ## 1.0.6
 
 ### Added
