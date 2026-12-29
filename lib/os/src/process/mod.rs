@@ -670,6 +670,52 @@ pub fn spawn_breaking_away(
 	}
 }
 
+/// Resumes a process created suspended; errors when it cannot be resumed.
+#[cfg(windows)]
+pub fn resume_suspended(pid: u32) -> io::Result<()> {
+	use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+	use windows_sys::Win32::{
+		Foundation::INVALID_HANDLE_VALUE,
+		System::{
+			Diagnostics::ToolHelp::{
+				CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+			},
+			Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+		},
+	};
+
+	// SAFETY: a system thread snapshot with no inherited handle.
+	let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+	if snapshot == INVALID_HANDLE_VALUE {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: a fresh handle this function owns.
+	let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+	let mut entry =
+		THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+	// SAFETY: a live snapshot and an entry whose size is set.
+	let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+	while more {
+		if entry.th32OwnerProcessID == pid {
+			// SAFETY: opens the snapshot's thread with the right to resume it.
+			let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+			if !thread.is_null() {
+				// SAFETY: a fresh thread handle this function owns.
+				let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+				// SAFETY: a live thread handle.
+				if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+					return Err(io::Error::last_os_error());
+				}
+				return Ok(());
+			}
+		}
+		// SAFETY: the snapshot stays live for the walk.
+		more = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+	}
+	Err(not_found())
+}
+
 /// Whether what a process in a job starts leaves the job.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

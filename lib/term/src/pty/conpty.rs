@@ -206,6 +206,11 @@ impl Process {
 		Ok(())
 	}
 
+	/// Duplicates this handle for a thread ending the process later.
+	pub(crate) fn duplicate(&self) -> io::Result<Self> {
+		Ok(Self { handle: self.handle.try_clone()?, pid: self.pid })
+	}
+
 	/// The exit code of the ended process.
 	fn code(&self) -> io::Result<u32> {
 		let mut code = 0;

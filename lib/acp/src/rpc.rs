@@ -195,6 +195,54 @@ struct Shared {
 	wake:    Wake,
 }
 
+/// Starts agent `command` suspended and outside the pane's job when allowed.
+#[cfg(windows)]
+fn spawn_suspended(mut command: Command) -> io::Result<Child> {
+	use std::os::windows::process::CommandExt as _;
+
+	use windows_sys::Win32::{
+		Foundation::ERROR_ACCESS_DENIED,
+		System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED},
+	};
+
+	let mut retry = duplicate_command(&command);
+	let flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+	command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+	match tokio::process::Command::from(command).spawn() {
+		Err(error) if error.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() => {
+			retry.creation_flags(flags);
+			tokio::process::Command::from(retry).spawn()
+		},
+		spawned => spawned,
+	}
+}
+
+#[cfg(windows)]
+fn duplicate_command(command: &Command) -> Command {
+	use std::process::Stdio;
+
+	let mut copy = Command::new(command.get_program());
+	copy.args(command.get_args());
+	if let Some(dir) = command.get_current_dir() {
+		copy.current_dir(dir);
+	}
+	for (key, value) in command.get_envs() {
+		match value {
+			Some(value) => {
+				copy.env(key, value);
+			},
+			None => {
+				copy.env_remove(key);
+			},
+		}
+	}
+	copy
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	copy
+}
+
 /// Starts the agent `command` with piped stdio; `wake` is called whenever a
 /// message arrives or the agent ends.
 ///
@@ -212,6 +260,10 @@ pub fn spawn(mut command: Command, wake: Wake) -> Result<Connection, SpawnError>
 	detach(&mut command);
 	let runtime = stencil_os::io(Qos::User);
 	let _guard = runtime.enter();
+	#[cfg(windows)]
+	let mut child = spawn_suspended(command)
+		.map_err(|source| SpawnError::Program { program: program.clone(), source })?;
+	#[cfg(not(windows))]
 	let mut child = tokio::process::Command::from(command)
 		.spawn()
 		.map_err(|source| SpawnError::Program { program: program.clone(), source })?;
@@ -231,6 +283,18 @@ pub fn spawn(mut command: Command, wake: Wake) -> Result<Connection, SpawnError>
 		let source = io::Error::other(stencil_i18n::tr!("error.missing_pipes").into_owned());
 		return Err(SpawnError::Program { program, source });
 	};
+	#[cfg(windows)]
+	if let Err(source) = child
+		.id()
+		.ok_or_else(|| io::Error::other("the agent started without a process id"))
+		.and_then(stencil_os::process::resume_suspended)
+	{
+		let _ = child.start_kill();
+		stencil_os::io(Qos::Background).spawn(async move {
+			let _ = child.wait().await;
+		});
+		return Err(SpawnError::Program { program, source });
+	}
 	tracing::debug!(pid = child.id(), program, "agent started");
 	let running = Running {
 		child,
